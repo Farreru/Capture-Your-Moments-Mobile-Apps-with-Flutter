@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+moments.db
+uploads/
+.git/
+venv/

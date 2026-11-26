@@ -1,0 +1,19 @@
+services:
+  capture_your_moment_backend:
+    container_name: capture_your_moment_backend
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    # ports:
+    #   - "8000:8000"
+    volumes:
+      - .:/app
+      - ./uploads:/app/uploads
+    networks:
+      - production
+
+networks:
+  production:
+    name: production
+    driver: bridge
