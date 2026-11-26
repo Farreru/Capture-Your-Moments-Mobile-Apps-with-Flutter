@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -41,7 +42,8 @@ class NewMomentPage extends StatefulWidget {
   State<NewMomentPage> createState() => _NewMomentPageState();
 }
 
-class _NewMomentPageState extends State<NewMomentPage> {
+class _NewMomentPageState extends State<NewMomentPage>
+    with WidgetsBindingObserver {
   final _formKey = GlobalKey<FormState>();
   final _captionController = TextEditingController();
   late final ImagePicker _picker;
@@ -52,6 +54,15 @@ class _NewMomentPageState extends State<NewMomentPage> {
   String _selectedColorHex = AppTheme.textCardPalette.first.hex;
   bool _isPublic = false;
   bool _isSaving = false;
+
+  // Live camera state
+  List<CameraDescription> _cameras = const [];
+  int _cameraIndex = 0;
+  CameraController? _cameraController;
+  bool _isCameraInitializing = true;
+  bool _isTakingPicture = false;
+  String? _cameraError;
+  FlashMode _flashMode = FlashMode.off;
 
   // Sensor state
   StreamSubscription<AccelerometerEvent>? _accelSub;
@@ -68,10 +79,160 @@ class _NewMomentPageState extends State<NewMomentPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _picker = widget.imagePicker ?? ImagePicker();
+    _initCamera();
     _startAccelerometer();
     _loadDeviceInfo();
     _refreshLocation();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _disposeCameraController();
+    } else if (state == AppLifecycleState.resumed &&
+        _mode == _CaptureMode.camera &&
+        _photoPath == null) {
+      _startCameraAt(_cameraIndex);
+    }
+  }
+
+  Future<void> _initCamera() async {
+    setState(() {
+      _isCameraInitializing = true;
+      _cameraError = null;
+    });
+    try {
+      _cameras = await availableCameras();
+      if (!mounted) return;
+      if (_cameras.isEmpty) {
+        setState(() {
+          _isCameraInitializing = false;
+          _cameraError = 'No camera detected on this device.';
+        });
+        return;
+      }
+      final backIdx = _cameras.indexWhere(
+        (c) => c.lensDirection == CameraLensDirection.back,
+      );
+      _cameraIndex = backIdx >= 0 ? backIdx : 0;
+      await _startCameraAt(_cameraIndex);
+    } on CameraException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isCameraInitializing = false;
+        _cameraError = e.description ?? 'Camera permission denied.';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isCameraInitializing = false;
+        _cameraError = 'Could not start camera preview.';
+      });
+    }
+  }
+
+  Future<void> _startCameraAt(int index) async {
+    if (_cameras.isEmpty) return;
+    setState(() {
+      _isCameraInitializing = true;
+      _cameraError = null;
+    });
+    await _disposeCameraController();
+
+    final controller = CameraController(
+      _cameras[index],
+      ResolutionPreset.high,
+      enableAudio: false,
+      imageFormatGroup: ImageFormatGroup.jpeg,
+    );
+
+    try {
+      await controller.initialize();
+      await controller.setFlashMode(_flashMode);
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      setState(() {
+        _cameraController = controller;
+        _isCameraInitializing = false;
+      });
+    } on CameraException catch (e) {
+      await controller.dispose();
+      if (!mounted) return;
+      setState(() {
+        _isCameraInitializing = false;
+        _cameraError = e.description ?? 'Camera access denied.';
+      });
+    } catch (_) {
+      await controller.dispose();
+      if (!mounted) return;
+      setState(() {
+        _isCameraInitializing = false;
+        _cameraError = 'Could not initialize camera.';
+      });
+    }
+  }
+
+  Future<void> _disposeCameraController() async {
+    final prev = _cameraController;
+    _cameraController = null;
+    if (prev != null) {
+      await prev.dispose();
+    }
+  }
+
+  Future<void> _capturePhoto() async {
+    final controller = _cameraController;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _isTakingPicture) {
+      return;
+    }
+    setState(() => _isTakingPicture = true);
+    try {
+      final file = await controller.takePicture();
+      if (!mounted) return;
+      setState(() => _photoPath = file.path);
+    } on CameraException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.description ?? 'Failed to capture photo.')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isTakingPicture = false);
+      }
+    }
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras.length < 2) return;
+    _cameraIndex = (_cameraIndex + 1) % _cameras.length;
+    await _startCameraAt(_cameraIndex);
+  }
+
+  Future<void> _cycleFlash() async {
+    final controller = _cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+    final next = switch (_flashMode) {
+      FlashMode.off => FlashMode.auto,
+      FlashMode.auto => FlashMode.torch,
+      _ => FlashMode.off,
+    };
+    try {
+      await controller.setFlashMode(next);
+      if (!mounted) return;
+      setState(() => _flashMode = next);
+    } catch (_) {
+      // Some front cameras don't support flash; ignore silently.
+    }
   }
 
   void _startAccelerometer() {
@@ -126,10 +287,10 @@ class _NewMomentPageState extends State<NewMomentPage> {
     }
   }
 
-  Future<void> _pickImage(ImageSource source) async {
+  Future<void> _pickFromGallery() async {
     try {
       final picked = await _picker.pickImage(
-        source: source,
+        source: ImageSource.gallery,
         imageQuality: 80,
         maxWidth: 1600,
       );
@@ -139,7 +300,7 @@ class _NewMomentPageState extends State<NewMomentPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.message ?? 'Permission denied for camera or gallery.'),
+          content: Text(e.message ?? 'Permission denied for gallery.'),
           action: SnackBarAction(
             label: 'Settings',
             onPressed: () => widget.locationService.openAppSettings(),
@@ -149,7 +310,7 @@ class _NewMomentPageState extends State<NewMomentPage> {
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not pick image.')),
+        const SnackBar(content: Text('Could not pick image from gallery.')),
       );
     }
   }
@@ -161,7 +322,9 @@ class _NewMomentPageState extends State<NewMomentPage> {
     if (_mode == _CaptureMode.camera && _photoPath == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Take a photo, pick from gallery, or switch to Colored Text Card.'),
+          content: Text(
+            'Tap the shutter to capture a photo, pick from gallery, or switch to Colored Text Card.',
+          ),
         ),
       );
       return;
@@ -200,7 +363,9 @@ class _NewMomentPageState extends State<NewMomentPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _accelSub?.cancel();
+    _cameraController?.dispose();
     _captionController.dispose();
     super.dispose();
   }
@@ -248,7 +413,7 @@ class _NewMomentPageState extends State<NewMomentPage> {
             ),
             const SizedBox(height: 18),
 
-            // Mode content: Camera or Text Card
+            // Mode content: Live Camera or Colored Text Card
             if (_mode == _CaptureMode.camera)
               _buildCameraSection(context, stability, moving)
             else
@@ -270,7 +435,8 @@ class _NewMomentPageState extends State<NewMomentPage> {
                 children: [
                   Row(
                     children: [
-                      Text("What's the memory?", style: theme.textTheme.titleSmall),
+                      Text("What's the memory?",
+                          style: theme.textTheme.titleSmall),
                       const Spacer(),
                       ValueListenableBuilder<TextEditingValue>(
                         valueListenable: _captionController,
@@ -279,7 +445,8 @@ class _NewMomentPageState extends State<NewMomentPage> {
                           return Text(
                             '$len/280',
                             style: theme.textTheme.labelSmall?.copyWith(
-                              color: len > 280 ? colorScheme.error : extra.muted,
+                              color:
+                                  len > 280 ? colorScheme.error : extra.muted,
                             ),
                           );
                         },
@@ -343,7 +510,8 @@ class _NewMomentPageState extends State<NewMomentPage> {
               ),
               child: SwitchListTile(
                 contentPadding: EdgeInsets.zero,
-                title: Text('Share to Explore', style: theme.textTheme.titleSmall),
+                title:
+                    Text('Share to Explore', style: theme.textTheme.titleSmall),
                 subtitle: Text(
                   'Make this moment visible to the community',
                   style: theme.textTheme.bodySmall,
@@ -399,132 +567,330 @@ class _NewMomentPageState extends State<NewMomentPage> {
     final colorScheme = theme.colorScheme;
     final extra = AppTheme.extraOf(context);
     final percent = (stability * 100).round();
+    final hasCapturedPhoto =
+        _photoPath != null && File(_photoPath!).existsSync();
+    final controller = _cameraController;
+    final isLiveReady =
+        controller != null && controller.value.isInitialized && !hasCapturedPhoto;
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 18),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 14),
       decoration: BoxDecoration(
         color: colorScheme.surface,
         borderRadius: BorderRadius.circular(20),
         border: Border.all(color: extra.cardBorder, width: 1.2),
         boxShadow: AppTheme.cardShadows(context),
       ),
-      child: Column(
-        children: [
-          AspectRatio(
-            aspectRatio: 4 / 5,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: _photoPath != null && File(_photoPath!).existsSync()
-                  ? Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Image.file(File(_photoPath!), fit: BoxFit.cover),
-                        Positioned(
-                          top: 10,
-                          right: 10,
-                          child: FilledButton.tonalIcon(
-                            onPressed: () => setState(() => _photoPath = null),
-                            icon: const Icon(Icons.refresh_rounded, size: 16),
-                            label: const Text('Retake'),
-                          ),
+      child: AspectRatio(
+        aspectRatio: 4 / 5,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: hasCapturedPhoto
+              ? Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Image.file(File(_photoPath!), fit: BoxFit.cover),
+                    Positioned(
+                      top: 12,
+                      right: 12,
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(0, 40),
                         ),
-                      ],
-                    )
-                  : Container(
-                      color: extra.softSurface,
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.photo_camera_outlined,
-                            size: 48,
-                            color: colorScheme.primary,
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            'Capture an instant photo',
-                            style: theme.textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '4:5 Polaroid frame • JPG/PNG',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                          const SizedBox(height: 18),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              FilledButton.icon(
-                                onPressed: () => _pickImage(ImageSource.camera),
-                                icon: const Icon(Icons.camera_alt_outlined, size: 18),
-                                label: const Text('Camera'),
+                        onPressed: () {
+                          setState(() => _photoPath = null);
+                          if (_cameraController == null) {
+                            _initCamera();
+                          }
+                        },
+                        icon: const Icon(Icons.refresh_rounded, size: 16),
+                        label: const Text('Retake'),
+                      ),
+                    ),
+                  ],
+                )
+              : Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    // Live camera preview or loading / fallback state
+                    if (isLiveReady)
+                      _buildCroppedCameraPreview(controller)
+                    else if (_isCameraInitializing)
+                      Container(
+                        color: colorScheme.secondary,
+                        alignment: Alignment.center,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            CircularProgressIndicator(
+                              color: colorScheme.primary,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              'Starting camera...',
+                              style: theme.textTheme.bodyMedium?.copyWith(
+                                color: colorScheme.onSecondary,
                               ),
-                              const SizedBox(width: 10),
-                              OutlinedButton.icon(
-                                onPressed: () => _pickImage(ImageSource.gallery),
-                                icon: const Icon(Icons.photo_library_outlined, size: 18),
-                                label: const Text('Gallery'),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Container(
+                        color: extra.softSurface,
+                        padding: const EdgeInsets.all(20),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.videocam_off_outlined,
+                              size: 42,
+                              color: colorScheme.primary,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              _cameraError ?? 'Camera unavailable',
+                              textAlign: TextAlign.center,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                            const SizedBox(height: 14),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    minimumSize: const Size(0, 42),
+                                  ),
+                                  onPressed: _initCamera,
+                                  icon: const Icon(Icons.refresh_rounded,
+                                      size: 16),
+                                  label: const Text('Retry'),
+                                ),
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    minimumSize: const Size(0, 42),
+                                  ),
+                                  onPressed: _pickFromGallery,
+                                  icon: const Icon(Icons.photo_library_outlined,
+                                      size: 16),
+                                  label: const Text('Gallery'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+
+                    // Top bar overlay: LIVE 4:5 pill + Flash & Flip buttons
+                    if (isLiveReady) ...[
+                      Positioned(
+                        top: 12,
+                        left: 12,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colorScheme.secondary.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: colorScheme.primary,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'LIVE 4:5',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colorScheme.onSecondary,
+                                  letterSpacing: 0.6,
+                                ),
                               ),
                             ],
                           ),
-                        ],
-                      ),
-                    ),
-            ),
-          ),
-          if (_sensorAvailable) ...[
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: moving
-                    ? colorScheme.errorContainer.withValues(alpha: 0.6)
-                    : colorScheme.secondaryContainer.withValues(alpha: 0.7),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Column(
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        moving ? Icons.vibration_rounded : Icons.screen_rotation_alt_rounded,
-                        size: 16,
-                        color: moving ? colorScheme.error : colorScheme.tertiary,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        moving ? 'Device is moving' : 'Hold steady',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: moving
-                              ? colorScheme.onErrorContainer
-                              : colorScheme.onSecondaryContainer,
                         ),
                       ),
-                      const Spacer(),
-                      Text(
-                        '$percent%',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: moving ? colorScheme.error : colorScheme.tertiary,
-                          fontWeight: FontWeight.w700,
+                      Positioned(
+                        top: 10,
+                        right: 10,
+                        child: Row(
+                          children: [
+                            _CameraOverlayIcon(
+                              icon: switch (_flashMode) {
+                                FlashMode.torch => Icons.flash_on_rounded,
+                                FlashMode.auto => Icons.flash_auto_rounded,
+                                _ => Icons.flash_off_rounded,
+                              },
+                              tooltip: 'Toggle flash',
+                              onTap: _cycleFlash,
+                            ),
+                            if (_cameras.length > 1) ...[
+                              const SizedBox(width: 8),
+                              _CameraOverlayIcon(
+                                icon: Icons.cameraswitch_rounded,
+                                tooltip: 'Switch camera',
+                                onTap: _switchCamera,
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+
+                      // Bottom overlay: Hold steady bar + Shutter & Gallery controls
+                      Positioned(
+                        left: 12,
+                        right: 12,
+                        bottom: 12,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_sensorAvailable)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                margin: const EdgeInsets.only(bottom: 12),
+                                decoration: BoxDecoration(
+                                  color: colorScheme.secondary
+                                      .withValues(alpha: 0.78),
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: Column(
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(
+                                          moving
+                                              ? Icons.vibration_rounded
+                                              : Icons
+                                                  .screen_rotation_alt_rounded,
+                                          size: 15,
+                                          color: moving
+                                              ? colorScheme.errorContainer
+                                              : colorScheme.tertiary,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          moving
+                                              ? 'Device is moving'
+                                              : 'Hold steady',
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                            color: colorScheme.onSecondary,
+                                          ),
+                                        ),
+                                        const Spacer(),
+                                        Text(
+                                          '$percent%',
+                                          style: theme.textTheme.labelMedium
+                                              ?.copyWith(
+                                            color: moving
+                                                ? colorScheme.errorContainer
+                                                : colorScheme.tertiary,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(999),
+                                      child: LinearProgressIndicator(
+                                        value: stability,
+                                        minHeight: 5,
+                                        color: moving
+                                            ? colorScheme.error
+                                            : colorScheme.tertiary,
+                                        backgroundColor: colorScheme.onSecondary
+                                            .withValues(alpha: 0.2),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                _CameraOverlayIcon(
+                                  icon: Icons.photo_library_outlined,
+                                  tooltip: 'Pick from gallery',
+                                  size: 46,
+                                  onTap: _pickFromGallery,
+                                ),
+                                GestureDetector(
+                                  onTap:
+                                      _isTakingPicture ? null : _capturePhoto,
+                                  child: Container(
+                                    width: 68,
+                                    height: 68,
+                                    padding: const EdgeInsets.all(4),
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: colorScheme.onPrimary,
+                                        width: 3,
+                                      ),
+                                    ),
+                                    child: Container(
+                                      decoration: BoxDecoration(
+                                        color: colorScheme.primary,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: _isTakingPicture
+                                          ? SizedBox(
+                                              width: 24,
+                                              height: 24,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2.5,
+                                                color: colorScheme.onPrimary,
+                                              ),
+                                            )
+                                          : Icon(
+                                              Icons.camera_alt_rounded,
+                                              color: colorScheme.onPrimary,
+                                              size: 26,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 46),
+                              ],
+                            ),
+                          ],
                         ),
                       ),
                     ],
-                  ),
-                  const SizedBox(height: 8),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(999),
-                    child: LinearProgressIndicator(
-                      value: stability,
-                      minHeight: 6,
-                      color: moving ? colorScheme.error : colorScheme.tertiary,
-                      backgroundColor: extra.cardBorder,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ],
+                  ],
+                ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCroppedCameraPreview(CameraController controller) {
+    final previewSize = controller.value.previewSize;
+    if (previewSize == null) {
+      return CameraPreview(controller);
+    }
+    // Camera sensor reports landscape dimensions; swap for portrait viewport.
+    return FittedBox(
+      fit: BoxFit.cover,
+      child: SizedBox(
+        width: previewSize.height,
+        height: previewSize.width,
+        child: CameraPreview(controller),
       ),
     );
   }
@@ -560,7 +926,8 @@ class _NewMomentPageState extends State<NewMomentPage> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
                   color: palette.foreground.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(999),
@@ -608,7 +975,8 @@ class _NewMomentPageState extends State<NewMomentPage> {
                       ),
                     ),
                     child: _selectedColorHex == option.hex
-                        ? Icon(Icons.check_rounded, size: 18, color: option.foreground)
+                        ? Icon(Icons.check_rounded,
+                            size: 18, color: option.foreground)
                         : null,
                   ),
                 ),
@@ -616,6 +984,41 @@ class _NewMomentPageState extends State<NewMomentPage> {
           ],
         ),
       ],
+    );
+  }
+}
+
+class _CameraOverlayIcon extends StatelessWidget {
+  const _CameraOverlayIcon({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.size = 40,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: colorScheme.secondary.withValues(alpha: 0.72),
+        shape: const CircleBorder(),
+        child: InkWell(
+          onTap: onTap,
+          customBorder: const CircleBorder(),
+          child: SizedBox(
+            width: size,
+            height: size,
+            child: Icon(icon, color: colorScheme.onSecondary, size: 20),
+          ),
+        ),
+      ),
     );
   }
 }
